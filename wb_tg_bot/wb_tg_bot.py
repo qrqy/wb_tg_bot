@@ -1,8 +1,9 @@
 import asyncio
 import html
+import json
 import os
 import sqlite3
-import time
+from decimal import Decimal, InvalidOperation
 from datetime import datetime, timezone
 
 import aiohttp
@@ -40,6 +41,25 @@ EVENTS = {
     (None, "cancel"): "Заказ отменён продавцом",
 }
 
+STATUS_LABELS = {
+    "new": "Новое сборочное задание",
+    "confirm": "Заказ находится в сборке",
+    "complete": "Продавец передал заказ в доставку Wildberries",
+    "cancel": "Заказ отменён продавцом",
+    "cancel_carrier": "Заказ отменён перевозчиком",
+    "waiting": "Заказ подтверждён продавцом, Wildberries ещё не получил заказ",
+    "sorted": "Заказ отсортирован Wildberries",
+    "sold": "Покупатель забрал заказ",
+    "canceled": "Заказ отменён продавцом",
+    "canceled_by_client": "Покупатель отказался от заказа при получении",
+    "declined_by_client": "Покупатель отменил заказ в первый час",
+    "defect": "Заказ отмечен как брак",
+    "ready_for_pickup": "Заказ прибыл в пункт выдачи заказов (ПВЗ)",
+    "postponed_delivery": "Доставка заказа перенесена",
+    "delivering_by_carrier": "Заказ передан перевозчику",
+    "canceled_by_carrier": "Заказ отменён перевозчиком",
+}
+
 class Store:
     def __init__(self, path):
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -63,7 +83,16 @@ class Store:
                 CREATE TABLE IF NOT EXISTS balance (
                     key TEXT PRIMARY KEY, value TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS status_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL,
+                    event_key TEXT NOT NULL, supplier_status TEXT, wb_status TEXT,
+                    changed_at TEXT NOT NULL, UNIQUE(order_id,event_key)
+                );
             """)
+            columns = {r[1] for r in self.db.execute("PRAGMA table_info(orders)")}
+            if "status_initialized" not in columns:
+                self.db.execute("ALTER TABLE orders ADD COLUMN status_initialized INTEGER NOT NULL DEFAULT 0")
+                self.db.execute("UPDATE orders SET status_initialized=1 WHERE supplier_status IS NOT NULL OR wb_status IS NOT NULL")
 
     def initialized(self):
         row = self.db.execute("SELECT value FROM settings WHERE key='initialized'").fetchone()
@@ -75,6 +104,63 @@ class Store:
 
     def tracked_ids(self):
         return [r[0] for r in self.db.execute("SELECT id FROM orders")]
+
+    def record_new_orders(self, orders):
+        """Persist each first-seen /orders/new result and its outbox event atomically."""
+        now = datetime.now(timezone.utc).isoformat()
+        created = 0
+        with self.db:
+            for order in orders:
+                if not isinstance(order, dict) or "id" not in order:
+                    log.warning("Ignoring malformed item from /api/v3/orders/new: %r", order)
+                    continue
+                oid = int(order["id"])
+                cursor = self.db.execute(
+                    "INSERT OR IGNORE INTO orders(id,article,data,created_at,new_notified,updated_at,status_initialized) VALUES(?,?,?,?,1,?,0)",
+                    (oid, str(order.get("article", "")), json.dumps(order, ensure_ascii=False), order.get("createdAt"), now),
+                )
+                if cursor.rowcount:
+                    created += 1
+                    message = format_order(order, "Новый FBS-заказ")
+                    self.db.execute("INSERT OR IGNORE INTO events(order_id,event_key,message) VALUES(?,?,?)", (oid, "new", message))
+                else:
+                    self.db.execute("UPDATE orders SET article=?,data=?,updated_at=? WHERE id=?", (str(order.get("article", "")), json.dumps(order, ensure_ascii=False), now, oid))
+        return created
+
+    def update_status(self, order_id, state):
+        supplier = state.get("supplierStatus")
+        wb = state.get("wbStatus")
+        now = datetime.now(timezone.utc).isoformat()
+        with self.db:
+            old = self.db.execute("SELECT * FROM orders WHERE id=?", (int(order_id),)).fetchone()
+            if not old:
+                return
+            next_supplier = supplier if supplier is not None else old["supplier_status"]
+            next_wb = wb if wb is not None else old["wb_status"]
+            if not old["status_initialized"]:
+                self.db.execute("UPDATE orders SET supplier_status=?,wb_status=?,status_initialized=1,updated_at=? WHERE id=?", (next_supplier, next_wb, now, int(order_id)))
+                return
+            if next_supplier == old["supplier_status"] and next_wb == old["wb_status"]:
+                return
+            changes = []
+            if supplier is not None and supplier != old["supplier_status"]:
+                changes.append(("supplier", old["supplier_status"], supplier))
+            if wb is not None and wb != old["wb_status"]:
+                changes.append(("wb", old["wb_status"], wb))
+            row = self.db.execute("SELECT data FROM orders WHERE id=?", (int(order_id),)).fetchone()
+            order = json.loads(row["data"])
+            for field, previous, current in changes:
+                event_key = f"status:{field}:{previous or 'none'}:{current}:{now}"
+                label = STATUS_LABELS.get(current, f"Статус заказа изменён: {current}")
+                self.db.execute("INSERT OR IGNORE INTO status_history(order_id,event_key,supplier_status,wb_status,changed_at) VALUES(?,?,?,?,?)", (int(order_id), event_key, next_supplier, next_wb, now))
+                duplicate_wb_cancel = field == "wb" and (
+                    (supplier == "cancel" and wb == "canceled")
+                    or (supplier == "cancel_carrier" and wb == "canceled_by_carrier")
+                )
+                if not duplicate_wb_cancel:
+                    message = format_order(order, label)
+                    self.db.execute("INSERT OR IGNORE INTO events(order_id,event_key,message) VALUES(?,?,?)", (int(order_id), event_key, message))
+            self.db.execute("UPDATE orders SET supplier_status=?,wb_status=?,updated_at=? WHERE id=?", (next_supplier, next_wb, now, int(order_id)))
 
     def upsert_order(self, order, supplier, wb, notify_new=False, initial=False):
         oid = int(order["id"])
@@ -109,7 +195,10 @@ class Store:
 
     def get_balance(self, key):
         r = self.db.execute("SELECT value FROM balance WHERE key=?", (key,)).fetchone()
-        return float(r[0]) if r else None
+        try:
+            return Decimal(r[0]) if r else None
+        except InvalidOperation:
+            return None
 
     def set_balance(self, key, value):
         with self.db:
@@ -118,9 +207,11 @@ class Store:
 store = Store(DB_PATH)
 bot = Bot(token=API_TOKEN)
 dp = Dispatcher()
-monitor_task = None
+new_orders_task = None
+status_task = None
 balance_task = None
 active_chat_id = None
+outbox_lock = asyncio.Lock()
 
 
 def key_name(key):
@@ -134,6 +225,21 @@ def format_order(order, title):
     price = order.get("salePrice", order.get("price"))
     amount = f"\nЦена: {int(price) / 100:.2f}" if isinstance(price, (int, float)) else ""
     return f"{title}\nАртикул: {article}\nID заказа: <code>{oid}</code>\nСоздан: {created}{amount}"
+
+
+def format_money(value):
+    return f"{value:,.2f}".replace(",", " ").replace(".", ",")
+
+
+def balance_notification(key, previous, current):
+    delta = current - previous
+    if delta == 0:
+        return None
+    label = "Основной баланс" if key == "current" else "Доступно к выводу"
+    sign = "+" if delta > 0 else "−"
+    direction = "📈 Баланс увеличился." if delta > 0 else "📉 Баланс уменьшился."
+    return (f"💰 Изменение баланса ({label})\nПредыдущий: {format_money(previous)} ₽\n"
+            f"Текущий: {format_money(current)} ₽\nИзменение: {sign}{format_money(abs(delta))} ₽\n{direction}")
 
 
 async def request(session, method, path, **kwargs):
@@ -157,26 +263,17 @@ async def request(session, method, path, **kwargs):
             await asyncio.sleep(2 ** attempt)
 
 
-async def fetch_orders(session):
-    # The FBS orders endpoint is cursor-paginated; query the last 90 days so
-    # active orders remain visible after restarts and long monitoring sessions.
-    params = {"dateFrom": int(time.time()) - 90 * 86400, "limit": 1000}
-    found = []
-    while True:
-        data = await request(session, "GET", "/api/v3/orders", params=params)
-        batch = data if isinstance(data, list) else data.get("orders", [])
-        found.extend(batch)
-        next_cursor = data.get("next") if isinstance(data, dict) else None
-        if not next_cursor or not batch:
-            break
-        params["next"] = next_cursor
-    return found
+async def fetch_new_orders(session):
+    data = await request(session, "GET", "/api/v3/orders/new")
+    if not isinstance(data, dict) or not isinstance(data.get("orders"), list):
+        raise WildberriesApiError("Unexpected response shape from /api/v3/orders/new")
+    return data["orders"]
 
 
 async def fetch_statuses(session, ids):
     result = {}
-    for offset in range(0, len(ids), 100):
-        chunk = ids[offset:offset + 100]
+    for offset in range(0, len(ids), 1000):
+        chunk = ids[offset:offset + 1000]
         if not chunk:
             continue
         data = await request(session, "POST", "/api/v3/orders/status", json={"orders": chunk})
@@ -186,53 +283,52 @@ async def fetch_statuses(session, ids):
 
 
 async def deliver_outbox(chat_id):
-    for row in store.pending_events():
-        try:
-            await bot.send_message(chat_id, row["message"], parse_mode=ParseMode.HTML)
-        except Exception as exc:
-            log.warning(
-                "Telegram delivery failed for order %s; event stays queued: %s",
-                row["order_id"], describe_error(exc),
-            )
-            break
-        store.mark_sent(row["order_id"], row["event_key"])
-        log.info("Order %s: event %r sent to chat %s", row["order_id"], row["event_key"], chat_id)
+    async with outbox_lock:
+        for row in store.pending_events():
+            try:
+                await bot.send_message(chat_id, row["message"], parse_mode=ParseMode.HTML)
+            except Exception as exc:
+                log.warning("Telegram delivery failed for order %s; event stays queued: %s", row["order_id"], describe_error(exc))
+                break
+            store.mark_sent(row["order_id"], row["event_key"])
+            log.info("Order %s: event %r sent to chat %s", row["order_id"], row["event_key"], chat_id)
 
 
-async def monitor(chat_id):
+async def monitor_new_orders(chat_id):
     headers = {"Authorization": WB_API}
-    started = datetime.now(timezone.utc)
     async with aiohttp.ClientSession(headers=headers) as session:
         while True:
             try:
-                orders = await fetch_orders(session)
-                ids = [int(o["id"]) for o in orders if "id" in o]
-                statuses = await fetch_statuses(session, ids)
-                bootstrapping = not store.initialized()
-                for order in orders:
-                    oid = int(order["id"])
-                    state = statuses.get(oid, {})
-                    created = order.get("createdAt")
-                    genuinely_new = False
-                    if bootstrapping and created:
-                        try:
-                            genuinely_new = datetime.fromisoformat(created.replace("Z", "+00:00")) >= started
-                        except ValueError:
-                            pass
-                    elif not bootstrapping:
-                        genuinely_new = oid not in store.tracked_ids()
-                    store.upsert_order(order, state.get("supplierStatus"), state.get("wbStatus"), genuinely_new, initial=bootstrapping)
-                if bootstrapping:
-                    store.set_initialized()
-                    log.info("Initial snapshot saved: %d orders", len(orders))
+                orders = await fetch_new_orders(session)
+                created = store.record_new_orders(orders)
                 queued = len(store.pending_events())
                 await deliver_outbox(chat_id)
-                log.info("Poll ok: %d orders, %d events queued", len(orders), queued)
+                log.info("New-order poll ok: %d API orders, %d newly recorded, %d events queued", len(orders), created, queued)
             except asyncio.CancelledError:
                 raise
             except WildberriesApiError as exc:
-                # API outages and timeouts are recoverable; keep polling quietly.
-                log.warning("Orders API temporarily unavailable: %s", describe_error(exc))
+                log.warning("New-order API temporarily unavailable: %s", describe_error(exc))
+            except Exception:
+                log.exception("Unexpected new-order monitor error")
+            await asyncio.sleep(POLL_SECONDS)
+
+
+async def monitor_order_statuses(chat_id):
+    async with aiohttp.ClientSession(headers={"Authorization": WB_API}) as session:
+        while True:
+            try:
+                ids = store.tracked_ids()
+                states = await fetch_statuses(session, ids) if ids else {}
+                for oid, state in states.items():
+                    store.update_status(oid, state)
+                await deliver_outbox(chat_id)
+                log.info("Status poll ok: %d tracked, %d returned", len(ids), len(states))
+            except asyncio.CancelledError:
+                raise
+            except WildberriesApiError as exc:
+                log.warning("Order-status API temporarily unavailable: %s", describe_error(exc))
+            except Exception:
+                log.exception("Unexpected order-status monitor error")
             await asyncio.sleep(POLL_SECONDS)
 
 
@@ -251,15 +347,20 @@ async def monitor_balance(chat_id):
                         data = await resp.json()
                         for key in ("current", "for_withdraw"):
                             value = data.get(key)
+                            try:
+                                current = Decimal(str(value)) if value is not None else None
+                            except (InvalidOperation, ValueError):
+                                log.warning("Balance API returned invalid %s value: %r", key, value)
+                                continue
                             old = store.get_balance(key)
-                            if value is not None and old is not None and float(value) != old:
+                            if current is not None and old is not None and current != old:
                                 try:
-                                    await bot.send_message(chat_id, f"Баланс {key}: {old:,.2f} -> {float(value):,.2f}")
+                                    await bot.send_message(chat_id, balance_notification(key, old, current))
                                 except Exception as exc:
                                     log.warning("Could not send balance change notification: %s", describe_error(exc))
                                     continue
-                            if value is not None:
-                                store.set_balance(key, value)
+                            if current is not None:
+                                store.set_balance(key, current)
                     else:
                         log.warning("Balance API returned %s: %s", resp.status, (await resp.text())[:500])
             except asyncio.CancelledError:
@@ -275,7 +376,7 @@ async def monitor_balance(chat_id):
 
 @dp.message(Command("start"))
 async def start_handler(message: types.Message):
-    global monitor_task, balance_task, active_chat_id
+    global new_orders_task, status_task, balance_task, active_chat_id
     try:
         await check_api()
     except Exception as exc:
@@ -284,9 +385,13 @@ async def start_handler(message: types.Message):
         return
     active_chat_id = message.chat.id
     started = 0
-    if monitor_task is None or monitor_task.done():
-        monitor_task = asyncio.create_task(monitor(message.chat.id), name=f"Orders monitoring for chat {message.chat.id}")
-        monitor_task.add_done_callback(lambda task: log_task_end(task, bot, message.chat.id))
+    if new_orders_task is None or new_orders_task.done():
+        new_orders_task = asyncio.create_task(monitor_new_orders(message.chat.id), name=f"New-order monitoring for chat {message.chat.id}")
+        new_orders_task.add_done_callback(lambda task: log_task_end(task, bot, message.chat.id))
+        started += 1
+    if status_task is None or status_task.done():
+        status_task = asyncio.create_task(monitor_order_statuses(message.chat.id), name=f"Order-status monitoring for chat {message.chat.id}")
+        status_task.add_done_callback(lambda task: log_task_end(task, bot, message.chat.id))
         started += 1
     if balance_task is None or balance_task.done():
         balance_task = asyncio.create_task(monitor_balance(message.chat.id), name=f"Balance monitoring for chat {message.chat.id}")
@@ -296,18 +401,18 @@ async def start_handler(message: types.Message):
         log.info("/start in chat %s: %d tasks started", message.chat.id, started)
     else:
         log.info("/start in chat %s: monitoring already running", message.chat.id)
-    await message.answer("Мониторинг FBS-заказов и баланса запущен. При первом опросе текущие заказы сохраняются без уведомлений.")
+    await message.answer("Мониторинг новых FBS-заказов, статусов и баланса запущен. Новые заказы определяются по /api/v3/orders/new.")
 
 
 @dp.message(Command("stop"))
 async def stop_handler(message: types.Message):
-    global monitor_task, balance_task, active_chat_id
-    tasks = [t for t in (monitor_task, balance_task) if t and not t.done()]
+    global new_orders_task, status_task, balance_task, active_chat_id
+    tasks = [t for t in (new_orders_task, status_task, balance_task) if t and not t.done()]
     for task in tasks:
         task.cancel(f"/stop in chat {message.chat.id}")
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
-    monitor_task = balance_task = None
+    new_orders_task = status_task = balance_task = None
     active_chat_id = None
     log.info("/stop in chat %s: %d tasks cancelled", message.chat.id, len(tasks))
     await message.answer("Мониторинг остановлен." if tasks else "Мониторинг не был запущен.")
@@ -315,8 +420,10 @@ async def stop_handler(message: types.Message):
 
 @dp.message(Command("status"))
 async def status_handler(message: types.Message):
-    is_running = monitor_task is not None and not monitor_task.done()
-    await message.answer(f"Мониторинг: {'запущен' if is_running else 'остановлен'}\nИнтервал опроса заказов: {POLL_SECONDS} сек.")
+    states = [("Новые заказы", new_orders_task), ("Статусы заказов", status_task), ("Баланс", balance_task)]
+    lines = [f"{name}: {'запущен' if task is not None and not task.done() else 'остановлен'}" for name, task in states]
+    lines.append(f"Интервал опроса заказов: {POLL_SECONDS} сек.")
+    await message.answer("\n".join(lines))
 
 
 @dp.message(Command("check"))
@@ -335,7 +442,7 @@ async def chatid_handler(message: types.Message):
 
 @dp.message(Command("help"))
 async def help_handler(message: types.Message):
-    await message.answer("/start — запустить мониторинг\n/stop — остановить\n/status — показать состояние\n/check — проверить WB API\n/chatid — показать ID чата")
+    await message.answer("/start — запустить мониторинг\n/stop — остановить\n/status — показать состояние\n/check — проверить WB API\n/chatid — показать ID чата\n/help — справка")
 
 
 async def main():
