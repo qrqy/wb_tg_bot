@@ -70,6 +70,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.record_new_orders([order]), 1)
         self.assertEqual(self.store.record_new_orders([order]), 0)
         self.assertEqual(len(self.store.pending_events()), 1)
+        self.assertIn("Новый заказ", self.store.pending_events()[0]["message"])
         path = self.store.db.execute("PRAGMA database_list").fetchone()[2]
         self.store.db.close()
         reopened = app.Store(path)
@@ -79,21 +80,36 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(len(reopened.pending_events()), 2)
         reopened.db.close()
 
-    def test_status_initial_baseline_then_transition_once(self):
+    def test_sold_status_notifies_once_after_unnotified_transition(self):
         self.store.record_new_orders([self.order(123)])
         self.store.update_status(123, {"supplierStatus": "new", "wbStatus": "waiting"})
         self.assertEqual(len(self.store.pending_events()), 1)  # only new-order event
-        self.store.update_status(123, {"supplierStatus": "confirm", "wbStatus": "waiting"})
+        self.store.update_status(123, {"supplierStatus": "complete", "wbStatus": "waiting"})
+        self.assertEqual(len(self.store.pending_events()), 1)  # delivery transition is stored, not notified
+        self.store.update_status(123, {"supplierStatus": "complete", "wbStatus": "sold"})
         self.assertEqual(len(self.store.pending_events()), 2)
-        self.store.update_status(123, {"supplierStatus": "confirm", "wbStatus": "waiting"})
+        self.assertIn("Вручен", self.store.pending_events()[-1]["message"])
+        self.store.update_status(123, {"supplierStatus": "complete", "wbStatus": "sold"})
         self.assertEqual(len(self.store.pending_events()), 2)
-        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM status_history").fetchone()[0], 1)
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM status_history").fetchone()[0], 2)
 
-    def test_matching_seller_cancel_statuses_create_one_message(self):
+    def test_refusal_statuses_share_one_notification_category(self):
         self.store.record_new_orders([self.order(123)])
-        self.store.update_status(123, {"supplierStatus": "confirm", "wbStatus": "waiting"})
-        self.store.update_status(123, {"supplierStatus": "cancel", "wbStatus": "canceled"})
-        self.assertEqual(len(self.store.pending_events()), 2)  # new order plus one cancellation notice
+        self.store.update_status(123, {"supplierStatus": "new", "wbStatus": "waiting"})
+        for refusal_status in ("declined_by_client", "canceled_by_client", "defect"):
+            self.store.update_status(123, {"supplierStatus": "new", "wbStatus": refusal_status})
+        notifications = self.store.pending_events()
+        self.assertEqual(len(notifications), 4)  # new order plus three refusal/refund notices
+        self.assertTrue(all("Отказ/Возврат" in row["message"] for row in notifications[1:]))
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM status_history").fetchone()[0], 3)
+
+    def test_unselected_statuses_are_saved_without_telegram_events(self):
+        self.store.record_new_orders([self.order(123)])
+        self.store.update_status(123, {"supplierStatus": "new", "wbStatus": "waiting"})
+        self.store.update_status(123, {"supplierStatus": "confirm", "wbStatus": "sorted"})
+        self.assertEqual(len(self.store.pending_events()), 1)  # new-order notice only
+        row = self.store.db.execute("SELECT supplier_status,wb_status FROM orders WHERE id=123").fetchone()
+        self.assertEqual(tuple(row), ("confirm", "sorted"))
         self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM status_history").fetchone()[0], 2)
 
     def test_missing_status_does_not_clear_known_status(self):

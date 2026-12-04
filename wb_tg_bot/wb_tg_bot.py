@@ -41,23 +41,11 @@ EVENTS = {
     (None, "cancel"): "Заказ отменён продавцом",
 }
 
-STATUS_LABELS = {
-    "new": "Новое сборочное задание",
-    "confirm": "Заказ находится в сборке",
-    "complete": "Продавец передал заказ в доставку Wildberries",
-    "cancel": "Заказ отменён продавцом",
-    "cancel_carrier": "Заказ отменён перевозчиком",
-    "waiting": "Заказ подтверждён продавцом, Wildberries ещё не получил заказ",
-    "sorted": "Заказ отсортирован Wildberries",
-    "sold": "Покупатель забрал заказ",
-    "canceled": "Заказ отменён продавцом",
-    "canceled_by_client": "Покупатель отказался от заказа при получении",
-    "declined_by_client": "Покупатель отменил заказ в первый час",
-    "defect": "Заказ отмечен как брак",
-    "ready_for_pickup": "Заказ прибыл в пункт выдачи заказов (ПВЗ)",
-    "postponed_delivery": "Доставка заказа перенесена",
-    "delivering_by_carrier": "Заказ передан перевозчику",
-    "canceled_by_carrier": "Заказ отменён перевозчиком",
+NOTIFY_WB_STATUSES = {
+    "sold": "Вручен",
+    "canceled_by_client": "Отказ/Возврат",
+    "declined_by_client": "Отказ/Возврат",
+    "defect": "Отказ/Возврат",
 }
 
 class Store:
@@ -121,7 +109,7 @@ class Store:
                 )
                 if cursor.rowcount:
                     created += 1
-                    message = format_order(order, "Новый FBS-заказ")
+                    message = format_order(order, "Новый заказ")
                     self.db.execute("INSERT OR IGNORE INTO events(order_id,event_key,message) VALUES(?,?,?)", (oid, "new", message))
                 else:
                     self.db.execute("UPDATE orders SET article=?,data=?,updated_at=? WHERE id=?", (str(order.get("article", "")), json.dumps(order, ensure_ascii=False), now, oid))
@@ -151,13 +139,9 @@ class Store:
             order = json.loads(row["data"])
             for field, previous, current in changes:
                 event_key = f"status:{field}:{previous or 'none'}:{current}:{now}"
-                label = STATUS_LABELS.get(current, f"Статус заказа изменён: {current}")
                 self.db.execute("INSERT OR IGNORE INTO status_history(order_id,event_key,supplier_status,wb_status,changed_at) VALUES(?,?,?,?,?)", (int(order_id), event_key, next_supplier, next_wb, now))
-                duplicate_wb_cancel = field == "wb" and (
-                    (supplier == "cancel" and wb == "canceled")
-                    or (supplier == "cancel_carrier" and wb == "canceled_by_carrier")
-                )
-                if not duplicate_wb_cancel:
+                label = NOTIFY_WB_STATUSES.get(current) if field == "wb" else None
+                if label:
                     message = format_order(order, label)
                     self.db.execute("INSERT OR IGNORE INTO events(order_id,event_key,message) VALUES(?,?,?)", (int(order_id), event_key, message))
             self.db.execute("UPDATE orders SET supplier_status=?,wb_status=?,updated_at=? WHERE id=?", (next_supplier, next_wb, now, int(order_id)))
